@@ -2,29 +2,22 @@
 #![no_main]
 use embassy_executor::Spawner;
 use embassy_rp::block::ImageDef;
-//use embassy_rp::pio_programs::spi;
 use embassy_rp::uart::{Uart, Config};
 use embassy_rp::uart::Blocking as UartBlocking;
-use embassy_rp::i2c::{self, I2c, Instance};
+use embassy_rp::i2c::{self, I2c};
 use embassy_rp::i2c::Blocking as I2cBlocking;
-use embassy_rp::spi::{Spi, Config as SpiConfig};
+use embassy_rp::peripherals::{I2C0, I2C1};
 use embassy_rp::gpio::{Level, Output};
-use embassy_rp::multicore;
-use embedded_hal_bus::spi::ExclusiveDevice;
-use embedded_graphics::draw_target::DrawTarget;
-use embedded_graphics::pixelcolor::Rgb565;
-use embedded_graphics::prelude::*;
-use mipidsi::{Builder, models::ILI9341Rgb565};
-use mipidsi::interface::SpiInterface;
-use mipidsi::options::ColorOrder;
 use core::fmt::Write;
-use embassy_time::Delay;
 use embassy_time::Timer;
 use embassy_time::{Duration, Instant, Ticker};
 use {defmt_rtt as _, panic_probe as _};
-use defmt::info;
+mod bitbang_i2c;
+mod sgp30;
+// Display is unplugged for now (GPIO6/7 went to I2C1); the graph code is kept for when it comes back.
+#[allow(dead_code)]
 mod graph;
-use graph::ShortGraph;
+use bitbang_i2c::BitBangI2c;
 
 #[unsafe(link_section = ".start_block")]
 #[used]
@@ -49,126 +42,129 @@ impl<'a, 'd> core::fmt::Write for UartWriter<'a, 'd> {
     }
 }
 
-async fn sgp30_init<T: Instance>(sensor: &mut I2c<'_, T, I2cBlocking>) {
-    sensor.blocking_write(0x58u16, &[0x20, 0x03]).unwrap();
-    Timer::after_millis(10).await;
+const SENSOR_COUNT: usize = 3;
+type Reading = Result<(u16, u16), sgp30::Error>;
+
+/// The three SGP30s, one per bus since they all live at address 0x58.
+/// Sensor numbers (1..=3) are what shows up in the UART tags (H2_1, CO2_3, ...).
+struct Sensors<'d> {
+    s1: I2c<'d, I2C0, I2cBlocking>, // GPIO0 SDA / GPIO1 SCL
+    s2: I2c<'d, I2C1, I2cBlocking>, // GPIO6 SDA / GPIO7 SCL
+    s3: BitBangI2c<'d>,             // GPIO28 SDA / GPIO29 SCL
 }
 
-// Measure_IAQ (0x2008): returns CO2-equivalent (ppm) then TVOC (ppb).
-// Datasheet max conversion time is 12ms; the SGP30's dynamic baseline
-// compensation algorithm requires this to be triggered at exactly 1Hz, so
-// the caller is responsible for pacing calls to this, not just the delay below.
-async fn sgp30_measure_iaq<T: Instance>(sensor: &mut I2c<'_, T, I2cBlocking>) -> (u16, u16) {
-    sensor.blocking_write(0x58u16, &[0x20, 0x08]).unwrap();
-    Timer::after_millis(15).await;
-    let mut buf = [0u8; 6];
-    sensor.blocking_read(0x58u16, &mut buf).unwrap();
-    let co2 = u16::from_be_bytes([buf[0], buf[1]]);
-    let voc = u16::from_be_bytes([buf[3], buf[4]]);
-    (co2, voc)
+impl Sensors<'_> {
+    /// Kicks off the same command on every sensor so they all convert in parallel.
+    fn start(&mut self, cmd: &[u8; 2]) -> [Result<(), sgp30::Error>; SENSOR_COUNT] {
+        [
+            sgp30::send_command(&mut self.s1, cmd),
+            sgp30::send_command(&mut self.s2, cmd),
+            sgp30::send_command(&mut self.s3, cmd),
+        ]
+    }
+
+    /// Reads back every sensor whose command went through; the others keep their start error.
+    fn read(&mut self, started: [Result<(), sgp30::Error>; SENSOR_COUNT]) -> [Reading; SENSOR_COUNT] {
+        let [a, b, c] = started;
+        [
+            a.and_then(|_| sgp30::read_words(&mut self.s1)),
+            b.and_then(|_| sgp30::read_words(&mut self.s2)),
+            c.and_then(|_| sgp30::read_words(&mut self.s3)),
+        ]
+    }
 }
 
-// Measure_raw_signals (0x2050): returns raw H2 signal then raw Ethanol signal.
-// Datasheet max conversion time is 25ms; unlike Measure_IAQ this has no
-// baseline-compensation timing requirement, so it can be called as fast as
-// the conversion time allows.
-async fn sgp30_measure_raw<T: Instance>(sensor: &mut I2c<'_, T, I2cBlocking>) -> (u16, u16) {
-    sensor.blocking_write(0x58u16, &[0x20, 0x50]).unwrap();
-    Timer::after_millis(30).await;
-    let mut buf = [0u8; 6];
-    sensor.blocking_read(0x58u16, &mut buf).unwrap();
-    let h2 = u16::from_be_bytes([buf[0], buf[1]]);
-    let ethanol = u16::from_be_bytes([buf[3], buf[4]]);
-    (h2, ethanol)
+/// One measurement round from all sensors, held until it's printed.
+struct Sample {
+    t: f64,
+    tags: [&'static str; 2],
+    readings: [Reading; SENSOR_COUNT],
+}
+
+/// Prints e.g. `H2_2,12.345,13021`, or an `ERR,...` line if that sensor failed.
+/// ERR lines aren't 3 fields, so the capture scripts just echo them.
+fn print_sample(writer: &mut UartWriter, s: &Sample) {
+    for (i, reading) in s.readings.iter().enumerate() {
+        let n = i + 1;
+        match reading {
+            Ok((a, b)) => {
+                write!(writer, "{}_{},{:.3},{}\r\n", s.tags[0], n, s.t, a).ok();
+                write!(writer, "{}_{},{:.3},{}\r\n", s.tags[1], n, s.t, b).ok();
+            }
+            Err(e) => {
+                write!(writer, "ERR,{:.3},S{},{}/{},{:?}\r\n", s.t, n, s.tags[0], s.tags[1], e).ok();
+            }
+        }
+    }
+}
+
+fn now_s() -> f64 {
+    Instant::now().as_millis() as f64 / 1000.0
 }
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
-    
-    //i2c sensor releated
-    let mut sgp30_sensor = i2c::I2c::new_blocking(p.I2C0, p.PIN_1, p.PIN_0, i2c::Config::default());
-    let mut led = Output::new(p.PIN_18, Level::High);
-    //let mut backlight_level = Output::new(p.PIN_7,Level::Low);   Was for testing in switching over to pico pi tiny2350
 
-    
+    let mut led = Output::new(p.PIN_18, Level::High);
+
     //Uart Related
     let mut uarbest = Uart::new_blocking(p.UART1, p.PIN_26, p.PIN_27, Config::default());
     let mut writer = UartWriter(&mut uarbest);
 
-    
-    //SPI related
-    let display_clk = p.PIN_2; // done for tiny2350
-    let posi_pin = p.PIN_3 ; //serial data in, goes to RX Done for tiny2350
-    let mut data_select_pin = Output::new(p.PIN_4, Level::High); // Theoretically done tiny2350
-    let mut cont_sig = Output::new(p.PIN_5, Level::High); //done for tiny2350
-    let mut reset_pin = Output::new(p.PIN_6,Level::Low);
-    let mut backlight_level = Output::new(p.PIN_7,Level::High);
-    //let miso_pin = p.PIN_20;
-    let mut tft_config = SpiConfig::default();
-    tft_config.frequency = 4000000; //32mhz
-
-    let tft_display = Spi::new_blocking_txonly(p.SPI0, display_clk, posi_pin, tft_config);
-    
-    let spi_dev = ExclusiveDevice::new(tft_display, cont_sig, Delay).unwrap();
-    let mut buffer_spi = [0u8;512];
-    let di = SpiInterface::new(spi_dev, data_select_pin, &mut buffer_spi);
-
-    write!(writer, "Display init starting\r\n").unwrap();
-
-    let mut display = match Builder::new(ILI9341Rgb565, di)
-        .display_size(240, 320)
-        .color_order(ColorOrder::Bgr)
-        .reset_pin(reset_pin)
-        .init(&mut Delay)
-    {
-        Ok(d) => {
-            write!(writer, "Display init OK\r\n").unwrap();
-            d
-        }
-        Err(e) => {
-            // Blink the onboard LED fast forever so a failure is visible even
-            // without a UART terminal attached, and report the error over UART.
-            write!(writer, "Display init FAILED: {:?}\r\n", e).ok();
-            loop {
-                led.set_high();
-                Timer::after_millis(100).await;
-                led.set_low();
-                Timer::after_millis(100).await;
-            }
-        }
+    //i2c sensor related
+    let mut sensors = Sensors {
+        s1: i2c::I2c::new_blocking(p.I2C0, p.PIN_1, p.PIN_0, i2c::Config::default()),
+        s2: i2c::I2c::new_blocking(p.I2C1, p.PIN_7, p.PIN_6, i2c::Config::default()),
+        s3: BitBangI2c::new(p.PIN_28, p.PIN_29, 100_000),
     };
 
-    display.clear(Rgb565::RED).unwrap();
-    backlight_level.set_high();
-
-    sgp30_init(&mut sgp30_sensor).await;
-    write!(writer, "Program Start\r\n").unwrap();
-
-    // Display updates are parked for now (see ongoing display debugging) --
-    // a single full-screen SPI clear costs hundreds of ms, which alone blows
-    // the 50ms budget below many times over.
+    let init = sensors.start(&sgp30::CMD_IAQ_INIT);
+    Timer::after_millis(sgp30::IAQ_INIT_MS).await;
+    for (i, r) in init.iter().enumerate() {
+        match r {
+            Ok(()) => write!(writer, "S{} init OK\r\n", i + 1).ok(),
+            Err(e) => write!(writer, "ERR,{:.3},S{},init,{:?}\r\n", now_s(), i + 1, e).ok(),
+        };
+    }
+    write!(writer, "Program Start\r\n").ok();
 
     const RAW_PERIOD_MS: u64 = 50; // 20Hz, within the SGP30's ~25ms raw conversion limit
     const IAQ_EVERY_N_TICKS: u32 = (1000 / RAW_PERIOD_MS) as u32; // Measure_IAQ stays pinned to 1Hz
 
+    // Timing budget per 50 ms tick: ~30 ms raw conversion, +15 ms IAQ once a second,
+    // and up to ~25 ms of UART (12 lines at 115200 baud). Done in sequence that's
+    // too much, so each tick prints the *previous* tick's lines while the sensors
+    // are busy converting. Timestamps are captured at read time, so the one-tick
+    // print delay doesn't affect the data.
     let mut ticker = Ticker::every(Duration::from_millis(RAW_PERIOD_MS));
     let mut tick: u32 = 0;
+    let mut pending_raw: Option<Sample> = None;
+    let mut pending_iaq: Option<Sample> = None;
 
     loop {
         ticker.next().await;
         led.toggle();
 
-        let (h2, ethanol) = sgp30_measure_raw(&mut sgp30_sensor).await;
-        let raw_t = Instant::now().as_millis() as f64 / 1000.0;
-        write!(writer, "H2,{:.3},{}\r\n", raw_t, h2).unwrap();
-        write!(writer, "ETH,{:.3},{}\r\n", raw_t, ethanol).unwrap();
+        let started = sensors.start(&sgp30::CMD_MEASURE_RAW);
+        let ready_at = Instant::now() + Duration::from_millis(sgp30::MEASURE_RAW_MS);
+
+        if let Some(s) = pending_raw.take() {
+            print_sample(&mut writer, &s);
+        }
+        if let Some(s) = pending_iaq.take() {
+            print_sample(&mut writer, &s);
+        }
+
+        Timer::at(ready_at).await;
+        let readings = sensors.read(started);
+        pending_raw = Some(Sample { t: now_s(), tags: ["H2", "ETH"], readings });
 
         if tick % IAQ_EVERY_N_TICKS == 0 {
-            let (co2, voc) = sgp30_measure_iaq(&mut sgp30_sensor).await;
-            let iaq_t = Instant::now().as_millis() as f64 / 1000.0;
-            write!(writer, "CO2,{:.3},{}\r\n", iaq_t, co2).unwrap();
-            write!(writer, "TVOC,{:.3},{}\r\n", iaq_t, voc).unwrap();
+            let started = sensors.start(&sgp30::CMD_MEASURE_IAQ);
+            Timer::after_millis(sgp30::MEASURE_IAQ_MS).await;
+            let readings = sensors.read(started);
+            pending_iaq = Some(Sample { t: now_s(), tags: ["CO2", "TVOC"], readings });
         }
 
         tick = tick.wrapping_add(1);
